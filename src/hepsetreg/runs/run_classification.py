@@ -276,22 +276,31 @@ def train(config):
     #Check if the classification is on an encoded set of tokens or not
     if config["classification_type"] == "encoded":
 
+        #Create a list of the number of classes for each feature
+        #Eg. if you target ttbar_mass and ttbar_pt with 100 classes for each it would be (100,100)
+        classes_per_feature = [config["binning"][target_feature]["num_bins"] for target_feature in features["target"]]
+
+        #Total number of classes / number of logits
+        total_classes = np.sum(classes_per_feature)
+
         #Create autoencoder to go from the number of target features to the specified latent dimension
-        autoencoder = Autoencoder(config["encoding"]["latent_dim"], len(features["target"]))
+        autoencoder = Autoencoder(config["encoding"]["latent_dim"], (total_classes,))
 
         #Compile autoencoder
         autoencoder.compile(optimizer='adam', loss=losses.MeanSquaredError())
 
-        #Generate normalised target arrays of both the training data and the validation data
-        normalised_train_target_arr = get_normalised_target_bins(config["train_path"])
-        normalised_val_target_arr = get_normalised_target_bins(config["val_path"])
+        #Generate probabilities for the training and validation arrays (ie. 1 for the correct bin, 0 for others)
+        train_target_probs_arr = get_bin_probs(config["train_path"])
+        val_target_probs_arr = get_bin_probs(config["val_path"])
 
+        #Train the autoencoder
         autoencoder.fit(
-            normalised_train_target_arr, normalised_train_target_arr,
+            train_target_probs_arr, train_target_probs_arr,
             epochs=config["encoding"]["epochs"],
             shuffle=True,
-            validation_data=(normalised_val_target_arr, normalised_val_target_arr))
+            validation_data=(val_target_probs_arr, val_target_probs_arr))
 
+        #Save the autoencoder to be used in predict()
         autoencoder.save("path/to/model")
 
         dm = EncoderClassificationEventDataModule(

@@ -288,7 +288,7 @@ class ClassificationEventDataset(Dataset):
         target_arr = target_arr[indices]
 
         #Create a new array to hold the bin values
-        binned_target_arr = np.empty(target_arr.shape[::-1])
+        binned_target_arr = np.empty(target_arr.shape[::-1],dtype=int)
 
         #Bin the target array according to the bin edges
         for i,bin_edges in enumerate(feature_bin_edges):
@@ -314,7 +314,7 @@ class ClassificationEventDataset(Dataset):
         # ---- global / target: already fixed-size, zscore the whole array at once ----
         self.global_tensor = torch.from_numpy(zscore(global_arr, g_mean, g_std))
 
-        #Do not scaled the targets as they are bin values, not a continuous value
+        #Do not scale the targets as they are bin values, not a continuous value
         #Explicitly convert to an integer type
         self.target_tensor = (torch.from_numpy(binned_target_arr)).to(torch.int64)
 
@@ -324,7 +324,7 @@ class ClassificationEventDataset(Dataset):
         if keep_unscaled_data:
             self.global_unscaled_tensor = torch.from_numpy(global_arr)
 
-            #Do not scaled the targets as they are bin values, not a continuous value
+            #Do not scale the targets as they are bin values, not a continuous value
             #Explicitly convert to an integer type
             self.target_unscaled_tensor = (torch.from_numpy(binned_target_arr)).to(torch.int64)
 
@@ -526,7 +526,7 @@ class MultiDimensionalClassificationEventDataset(Dataset):
         # ---- global / target: already fixed-size, zscore the whole array at once ----
         self.global_tensor = torch.from_numpy(zscore(global_arr, g_mean, g_std))
 
-        #Do not scaled the targets as they are bin values, not a continuous value
+        #Do not scale the targets as they are bin values, not a continuous value
         #Explicitly convert to an integer type
         self.target_tensor = (torch.from_numpy(token_target_arr)).to(torch.int64)
 
@@ -536,7 +536,7 @@ class MultiDimensionalClassificationEventDataset(Dataset):
         if keep_unscaled_data:
             self.global_unscaled_tensor = torch.from_numpy(global_arr)
 
-            #Do not scaled the targets as they are bin values, not a continuous value
+            #Do not scale the targets as they are bin values, not a continuous value
             #Explicitly convert to an integer type
             self.target_unscaled_tensor = (torch.from_numpy(token_target_arr)).to(torch.int64)
 
@@ -672,6 +672,222 @@ class MultiDimensionalClassificationEventDataset(Dataset):
             batch["jet_unscaled"] = self.jet_unscaled_tensor[idx]
             batch["lepton_unscaled"] = self.lepton_unscaled_tensor[idx]
             batch["target_unscaled"] = self.target_unscaled_tensor[idx]
+        return batch
+
+class EncoderClassificationEventDataset(Dataset):
+    """
+    Parameters
+    ----------
+    source : str or (global, jet, lepton, target) tuple
+        Parquet path, or the arrays already split out (see `load_arrays`).
+    features : dict
+        Keys "global", "jet", "lepton", "target" -- field names to use.
+    indices, stats, keep_unscaled_data : see EventDataset5.EventDataset.
+    max_jets : int or None
+        Fixed jet-slot count every event is padded/truncated to. None (the
+        default) auto-detects the largest jet count actually present in
+        `source` -- no wasted padding, no risk of silently truncating a
+        real jet.
+    """
+
+    def __init__(self, source, *, features, feature_bin_edges, encoder, indices=None, stats=None, keep_unscaled_data=False, max_jets=None):
+        global_arr, jet_arr, lepton_arr, target_arr = (
+            load_arrays(source, features) if isinstance(source, str) else source
+        )
+
+        if indices is None:
+            indices = np.arange(len(global_arr))
+
+        #Iterate through each target feature's individual binning
+        for i,bin_edges in enumerate(feature_bin_edges):
+
+            #Filter out indices with values outside the binning range
+            mask = ( (target_arr[indices,i] >= bin_edges[0]) & (target_arr[indices,i] < bin_edges[-1]) )
+            indices = indices[mask]
+
+        #Apply filter to target array before binning
+        target_arr = target_arr[indices]
+
+        #Create a new array to hold the bin values
+        binned_target_arr = np.empty(target_arr.shape[::-1],dtype=int) #(num features, num events)
+
+        #Bin the target array according to the bin edges
+        for i,bin_edges in enumerate(feature_bin_edges):
+            binned_target_arr[i] = np.digitize(target_arr[:,i],bin_edges)-1
+
+        #Turn the bins into probabilities
+        classes_per_feature = [len(bin_edges)-1 for bin_edges in feature_bin_edges]
+        target_probs_arr = [ np.eye(num_bins, dtype=np.uint8)[binned_target_arr[i]]for i, num_bins in enumerate(classes_per_feature) ]
+
+        #Encode the probabilities
+        encoded_target_probs_arr = autoencoder.encoder(target_probs_arr).numpy()
+
+        indices = np.asarray(indices)
+        n_events = len(indices)
+
+        global_arr = global_arr[indices]
+
+        jet_sub = jet_arr[indices]
+        lepton_sub = lepton_arr[indices]
+        self.keep_unscaled_data = keep_unscaled_data
+
+        # fit/reuse stats on the RAGGED jets (real objects only) -- must
+        # happen before padding, or the padded zeros would skew the mean/std
+        self.stats = stats or self._compute_stats(global_arr, jet_sub, lepton_sub, target_arr, features)
+        g_mean, g_std = self.stats["global"]
+        j_mean, j_std = self.stats["jet"]
+        l_mean, l_std = self.stats["lepton"]
+        t_mean, t_std = self.stats["target"]
+
+        # ---- global / target: already fixed-size, zscore the whole array at once ----
+        self.global_tensor = torch.from_numpy(zscore(global_arr, g_mean, g_std))
+
+        #Do not scale the targets as it messes up the encoding
+        #No conversion necessary
+        self.target_tensor = target_probs_arr
+
+        #Keep the continuous values
+        self.continuous_target_tensor = torch.from_numpy(np.transpose(target_arr))
+
+        if keep_unscaled_data:
+            self.global_unscaled_tensor = torch.from_numpy(global_arr)
+
+            #Do not scale the targets as it messes up the encoding
+            #No conversion necessary
+            self.target_unscaled_tensor = target_probs_arr
+
+            #Don't scale the continuous tensor either
+            self.continuous_target_unscaled_tensor = torch.from_numpy(np.transpose(target_arr))
+
+        # ---- leptons: always exactly 2/event -> flatten, zscore, reshape ----
+        lep_flat = np.stack(
+            [ak.to_numpy(ak.flatten(lepton_sub[f])).astype(np.float32) for f in features["lepton"]], axis=1
+        )
+        self.lepton_tensor = torch.from_numpy(zscore(lep_flat, l_mean, l_std)).reshape(
+            n_events, 2, len(features["lepton"])
+        )
+        # always exactly 2 real leptons/event -> mask is trivially all-True,
+        # but TransformerBackbone.forward reads batch["lepton_mask"]
+        # unconditionally, so it still needs to be present.
+        self.lepton_mask = torch.ones(n_events, 2, dtype=torch.bool)
+        if keep_unscaled_data:
+            self.lepton_unscaled_tensor = torch.from_numpy(lep_flat).reshape(n_events, 2, len(features["lepton"]))
+
+        # ---- jets: ragged -> pad/truncate to `max_jets` fixed slots, ONCE ----
+        counts = ak.num(jet_sub, axis=1).to_numpy()
+        self.max_jets = max_jets if max_jets is not None else int(counts.max())
+
+        # One vectorized pad+fill+convert call per feature (not per event) --
+        # ak.pad_none pads every event's jet list up to max_jets with None
+        # (truncating longer ones, since clip=True); ak.fill_none turns those
+        # into 0.0.
+        jet_dense = np.stack(
+            [
+                ak.to_numpy(ak.fill_none(ak.pad_none(jet_sub[f], self.max_jets, clip=True), 0.0)).astype(np.float32)
+                for f in features["jet"]
+            ],
+            axis=-1,
+        )  # (n_events, max_jets, n_jet_features)
+
+        mask = np.arange(self.max_jets)[None, :] < counts[:, None]  # True = real jet
+        self.jet_mask = torch.from_numpy(mask)
+
+        if keep_unscaled_data:
+            self.jet_unscaled_tensor = torch.from_numpy(jet_dense.copy())
+
+        # In-place zscore: jets are the biggest tensor here, so avoid
+        # allocating a second full-size (n_events, max_jets, n_features)
+        # array just to hold the scaled copy.
+        jet_dense -= j_mean
+        jet_dense /= j_std + 1e-8
+        jet_dense[~mask] = 0.0  # padded slots stay exactly 0, not zscore(0)
+        self.jet_tensor = torch.from_numpy(jet_dense)
+
+    @staticmethod
+    def _compute_stats(global_arr, jet_arr, lepton_arr, target_arr, features):
+        jet_flat = np.stack(
+            [ak.to_numpy(ak.flatten(jet_arr[f])).astype(np.float32) for f in features["jet"]], axis=1
+        )
+        lep_flat = np.stack(
+            [ak.to_numpy(ak.flatten(lepton_arr[f])).astype(np.float32) for f in features["lepton"]], axis=1
+        )
+        return {
+            "global": (global_arr.mean(0), global_arr.std(0)),
+            "jet": (jet_flat.mean(0), jet_flat.std(0)),
+            "lepton": (lep_flat.mean(0), lep_flat.std(0)),
+            "target": (target_arr.mean(0), target_arr.std(0)),
+        }
+
+    def to(self, device):
+        """Move every cached tensor onto `device` (e.g. `torch.device('cuda')`)
+        in place, so `__getitem__`/`__getitems__` slice directly out of VRAM
+        instead of paying a host-to-device copy on every batch. Returns
+        `self` for chaining. All the CPU-side work (padding, z-scoring) has
+        already happened by construction time -- this is a one-time bulk
+        transfer of the finished tensors, not a repeated per-batch cost.
+        """
+        self.global_tensor = self.global_tensor.to(device)
+        self.target_tensor = self.target_tensor.to(device)
+        self.lepton_tensor = self.lepton_tensor.to(device)
+        self.lepton_mask = self.lepton_mask.to(device)
+        self.jet_tensor = self.jet_tensor.to(device)
+        self.jet_mask = self.jet_mask.to(device)
+        if self.keep_unscaled_data:
+            self.global_unscaled_tensor = self.global_unscaled_tensor.to(device)
+            self.target_unscaled_tensor = self.target_unscaled_tensor.to(device)
+            self.lepton_unscaled_tensor = self.lepton_unscaled_tensor.to(device)
+            self.jet_unscaled_tensor = self.jet_unscaled_tensor.to(device)
+        return self
+
+    def __len__(self):
+        return self.global_tensor.shape[0]
+
+    def __getitem__(self, idx):
+        item = {
+            "global": self.global_tensor[idx],
+            "jet": self.jet_tensor[idx],  # (max_jets, n_jet_features), fixed shape
+            "jet_mask": self.jet_mask[idx],  # (max_jets,)
+            "lepton": self.lepton_tensor[idx],
+            "lepton_mask": self.lepton_mask[idx],  # (2,), always True
+            "target": self.target_tensor[idx],
+        }
+        if self.keep_unscaled_data:
+            item["global_unscaled"] = self.global_unscaled_tensor[idx]
+            item["jet_unscaled"] = self.jet_unscaled_tensor[idx]
+            item["lepton_unscaled"] = self.lepton_unscaled_tensor[idx]
+            item["target_unscaled"] = self.target_unscaled_tensor[idx]
+        return item
+
+    def __getitems__(self, indices):
+        """Batched fetch: when a `Dataset` defines this, `DataLoader` calls
+        it ONCE per batch with the whole index list, instead of calling
+        `__getitem__` once per index (see
+        `torch.utils.data._utils.fetch._MapDatasetFetcher`). Since
+        everything here is already a dense tensor, a batch is just one
+        vectorized fancy-index per field -- no Python-level loop over the
+        batch at all, unlike the default `[dataset[i] for i in indices]` +
+        `default_collate` path (measured ~13x faster at batch_size=4096).
+
+        Returns the batch already collated as a dict of stacked tensors --
+        `EventDataModule` pairs this with an identity `collate_fn` so
+        nothing tries to re-collate it.
+        """
+        # index tensor must live on the same device as the data it indexes
+        # (matters once .to(device) has moved everything onto a GPU)
+        idx = torch.as_tensor(indices, device=self.global_tensor.device)
+        batch = {
+            "global": self.global_tensor[idx],
+            "jet": self.jet_tensor[idx],
+            "jet_mask": self.jet_mask[idx],
+            "lepton": self.lepton_tensor[idx],
+            "lepton_mask": self.lepton_mask[idx],
+            "target": self.target_tensor[:,idx],
+        }
+        if self.keep_unscaled_data:
+            batch["global_unscaled"] = self.global_unscaled_tensor[idx]
+            batch["jet_unscaled"] = self.jet_unscaled_tensor[idx]
+            batch["lepton_unscaled"] = self.lepton_unscaled_tensor[idx]
+            batch["target_unscaled"] = self.target_unscaled_tensor[:,idx]
         return batch
 
 def _identity_collate(batch):
