@@ -2,6 +2,8 @@
 
 import numpy as np
 
+from hepsetreg.datasets.EventDatasetBase import load_arrays
+
 #Calculates the bin edges for a given target feature
 def calculate_bin_edges(config,feature_name):
 

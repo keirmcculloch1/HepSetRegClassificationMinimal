@@ -51,11 +51,6 @@ import scipy.stats
 
 import scipy.special
 
-import tensorflow as tf
-
-from tensorflow.keras import layers, losses
-from tensorflow.keras.models import Model
-
 from hepsetreg.metrics import weighted_top_k_accuracy_sum, normalised_average_target_rank, ks_binned
 from hepsetreg.binning import calculate_bin_edges, generate_token_map, unbin, frequencies
 
@@ -81,7 +76,7 @@ def build_model(config):
         head = RegressionHead(d_model=config["d_model"], output_dim=len(features["target"]))
         return EventRegressor(backbone, head)
 
-    else if config["model_type"] == "classification":
+    elif config["model_type"] == "classification":
         #Create a list of the number of classes for each feature
         #Eg. if you target ttbar_mass and ttbar_pt with 100 classes for each it would be (100,100)
         classes_per_feature = [config["binning"][target_feature]["num_bins"] for target_feature in features["target"]]
@@ -89,7 +84,7 @@ def build_model(config):
         head = ClassificationHead(d_model=config["d_model"], classes_per_feature=classes_per_feature)
         return EventClassifier(backbone, head)
 
-    else if config["model_type"] == "multidimensional":
+    elif config["model_type"] == "multidimensional":
 
         #Create a list of the number of classes for each feature
         #Eg. if you target ttbar_mass and ttbar_pt with 100 classes for each it would be (100,100)
@@ -114,7 +109,7 @@ def train(config):
     feature_bin_edges = [calculate_bin_edges(config,target_feature) for target_feature in features["target"]]
 
     #Create the model, compile it (if the config says to) and set up the learning rate scheduling
-    model = build_multi_d_model(config)
+    model = build_model(config)
     if config["compile_model"]:
         model = torch.compile(model)
     # halve the learning rate when val_loss stops improving
@@ -140,7 +135,7 @@ def train(config):
 
         log_name = "event_regression"
 
-    else if config["model_type"] == "classification":
+    elif config["model_type"] == "classification":
 
         dm = ClassificationEventDataModule(
             config["train_path"], config["val_path"], features=config["features"], feature_bin_edges = feature_bin_edges, batch_size=config["batch_size"]
@@ -153,7 +148,7 @@ def train(config):
         log_name = "event_classification"
 
     #Check if the classification is on a multidimensional token or not
-    else if config["model_type"] == "multidimensional":
+    elif config["model_type"] == "multidimensional":
 
         token_map = generate_token_map(config)
 
@@ -226,7 +221,7 @@ def predict(config):
         module.load_state_dict(state_dict)
 
         target_features = model_config["features"]["target"]
-        ds = EventDataset(config["data_path"], features=model_config["features"], feature_bin_edges = feature_bin_edges, stats=stats, max_jets=max_jets)
+        ds = EventDataset(config["data_path"], features=model_config["features"], stats=stats, max_jets=max_jets)
         loader = DataLoader(ds, batch_size=config["batch_size"], shuffle=False, collate_fn=_identity_collate)
 
         # Trainer.predict() puts the module in eval mode, disables gradients,
@@ -236,10 +231,10 @@ def predict(config):
         outputs = trainer.predict(module, dataloaders=loader)  # list of per-batch {"pred", "target"} dicts
 
         #Continuous target values
-        continuous_targets = [torch.cat([out["target"][:,i] for out in outputs]) for i in range(len(target_features))]
+        continuous_targets = torch.stack([torch.cat([out["target"][:,i] for out in outputs]) for i in range(len(target_features))])
 
         #Continuous predictions
-        continuous_preds = [torch.cat([out["pred"][:,i] for out in outputs]) for i in range(len(target_features))]
+        continuous_preds = torch.stack([torch.cat([out["pred"][:,i] for out in outputs]) for i in range(len(target_features))])
 
         #Bin the continuous values the same as the classification methods
 
@@ -250,12 +245,12 @@ def predict(config):
         for i,bin_edges in enumerate(feature_bin_edges):
 
             #Filter out indices with values outside the binning range
-            mask = ( (continuous_targets[indices,i] >= bin_edges[0]) & (continuous_targets[indices,i] < bin_edges[-1]) )
+            mask = ( (continuous_targets[i,indices] >= bin_edges[0]) & (continuous_targets[i,indices] < bin_edges[-1]) )
             indices = indices[mask]
 
         #Apply filter to both continuous arrays
-        continuous_targets = continuous_targets[indices]
-        continuous_preds = continuous_preds[indices]
+        continuous_targets = continuous_targets[:,indices]
+        continuous_preds = continuous_preds[:,indices]
 
         #Create a new arrays to hold the binned values
         binned_targets = np.empty(continuous_targets.shape,dtype=int)
@@ -266,7 +261,7 @@ def predict(config):
             binned_targets[i] = np.digitize(continuous_targets[i],bin_edges)-1
             binned_targets[i] = np.digitize(continuous_preds[i],bin_edges)-1
 
-    else if config["model_type"] == "classification":
+    elif config["model_type"] == "classification":
 
         module = EventClassificationModule(model)
         # if the checkpoint was saved from a torch.compile(model)-wrapped run,
@@ -300,7 +295,7 @@ def predict(config):
         continuous_preds = np.array([unbin(binned_preds[i],feature_bin_edges[i]) for i,feature in enumerate(target_features)])
 
     #Check if the classification is on a multidimensional token or not
-    else if config["model_type"] == "multidimensional":
+    elif config["model_type"] == "multidimensional":
 
         token_map = generate_token_map(config)
 
@@ -380,7 +375,7 @@ def predict(config):
         continuous_preds = np.array([unbin(binned_preds[i],feature_bin_edges[i]) for i,feature in enumerate(target_features)])
 
     #Frequency with which each bin appears
-    target_frequencies = [frequencies(targets[i],config,feature) for i,feature in enumerate(target_features)]
+    target_frequencies = [frequencies(binned_targets[i],config,feature) for i,feature in enumerate(target_features)]
     #Filter out zero frequency values to prevent divide by zero errors
     filter_zero_map = [feature_freq != 0 for feature_freq in target_frequencies]
     #Apply filter
