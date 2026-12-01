@@ -273,54 +273,6 @@ def train(config):
     features = config["features"]
     feature_bin_edges = [calculate_bin_edges(config,target_feature) for target_feature in features["target"]]
 
-    #Check if the classification is on an encoded set of tokens or not
-    if config["model_type"] == "encoded":
-
-        #Create a list of the number of classes for each feature
-        #Eg. if you target ttbar_mass and ttbar_pt with 100 classes for each it would be (100,100)
-        classes_per_feature = [config["binning"][target_feature]["num_bins"] for target_feature in features["target"]]
-
-        #Total number of classes / number of logits
-        total_classes = np.sum(classes_per_feature)
-
-        #Create autoencoder to go from the number of target features to the specified latent dimension
-        autoencoder = Autoencoder(config["encoding"]["latent_dim"], (total_classes,))
-
-        #Compile autoencoder
-        autoencoder.compile(optimizer='adam', loss=losses.MeanSquaredError())
-
-        #Generate probabilities for the training and validation arrays (ie. 1 for the correct bin, 0 for others)
-        train_target_probs_arr = get_bin_probs(config["train_path"])
-        val_target_probs_arr = get_bin_probs(config["val_path"])
-
-        #Train the autoencoder
-        autoencoder.fit(
-            train_target_probs_arr, train_target_probs_arr,
-            epochs=config["encoding"]["epochs"],
-            shuffle=True,
-            validation_data=(val_target_probs_arr, val_target_probs_arr))
-
-        #Save the autoencoder to be used in predict()
-        autoencoder.save("path/to/model")
-
-        dm = EncoderClassificationEventDataModule(
-            config["train_path"], config["val_path"], features=config["features"], feature_bin_edges = feature_bin_edges, batch_size=config["batch_size"], encoder = autoencoder
-        )
-
-        model = build_encoder_model(config)
-        if config["compile_model"]:
-            model = torch.compile(model)
-        # halve the learning rate when val_loss stops improving
-        scheduler_fn = lambda optimizer: torch.optim.lr_scheduler.ReduceLROnPlateau(
-            optimizer, factor=0.5, patience=config["lr_patience"],
-        )
-
-        module = EncoderEventClassificationModule(
-            model, learning_rate=config["learning_rate"], loss_kind = "mse", scheduler_fn=scheduler_fn,
-        )
-
-        log_name = "encoder_event_classification"
-
     #Check if the classification is on a multidimensional token or not
     else if config["model_type"] == "multidimensional":
 
@@ -408,46 +360,6 @@ def predict(config):
     checkpoint = torch.load(config["checkpoint"], map_location="cpu", weights_only=False)
     saved = torch.load(config["stats"], map_location="cpu")
     stats, max_jets, model_config, feature_bin_edges = saved["stats"], saved["max_jets"], saved["model_config"], saved["bin_edges"]
-
-    #Check if the classification is on an encoded set of tokens or not
-    if config["model_type"] == "encoded":
-
-        #Load autoencoder trained in train()
-        autoencoder = keras.models.load_model("path/to/model")
-
-        model = build_encoder_model(model_config)
-        module = EncoderEventClassificationModule(model)
-        # if the checkpoint was saved from a torch.compile(model)-wrapped run,
-        # its keys are prefixed "_orig_mod." -- strip it so they match this
-        # plain, uncompiled model's keys.
-        state_dict = {k.replace("._orig_mod.", "."): v for k, v in checkpoint["state_dict"].items()}
-        module.load_state_dict(state_dict)
-
-        target_features = model_config["features"]["target"]
-        ds = EncoderClassificationEventDataset(config["data_path"], features=model_config["features"], feature_bin_edges = feature_bin_edges, stats=stats, max_jets=max_jets, encoder=autoencoder)
-        loader = DataLoader(ds, batch_size=config["batch_size"], shuffle=False, collate_fn=_identity_collate)
-
-        # Trainer.predict() puts the module in eval mode, disables gradients,
-        # and moves both module and batches to the accelerator -- no manual
-        # .eval()/.to(device)/no_grad()/per-batch transfer loop needed.
-        trainer = pl.Trainer(accelerator=config["accelerator"], devices=1, logger=False)
-        outputs = trainer.predict(module, dataloaders=loader)  # list of per-batch {"pred", "target"} dicts
-
-        #Raw target values
-        raw_targets = [torch.cat([out["target"][i] for out in outputs]) for i in range(len(target_features))]
-
-        #Binned target values
-        targets = bin_from_raw(raw_targets)
-
-        #Raw prediction values
-        raw_preds = [torch.cat([out["pred"][i] for out in outputs]) for i in range(len(target_features))]
-
-        #Binned prediction values
-        preds = bin_from_raw(raw_preds)
-
-        #Prediction logits don't exist for a regression like this
-        #Probably should just create an array of logits where the predicted bin has value 1 and all others have 0
-        pred_logits = 0
 
     #Check if the classification is on a multidimensional token or not
     else if config["model_type"] == "multidimensional":
