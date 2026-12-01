@@ -28,11 +28,20 @@ from pytorch_lightning.loggers import TensorBoardLogger
 from torch.utils.data import DataLoader
 
 from hepsetreg.backbones.backbone import TransformerBackbone
+
+from hepsetreg.backbones.head import EventRegressor, RegressionHead
 from hepsetreg.backbones.head import EventClassifier, ClassificationHead
 from hepsetreg.backbones.head import MultiDimensionalClassificationHead
+
 from hepsetreg.config import load_config
-from hepsetreg.datasets.EventDatasetBase import ClassificationEventDataModule, ClassificationEventDataset, _identity_collate, load_arrays
+
+from hepsetreg.datasets.EventDatasetBase import EventDataModule, EventDataset, _identity_collate, load_arrays
+from hepsetreg.datasets.EventDatasetBase import ClassificationEventDataModule, ClassificationEventDataset
 from hepsetreg.datasets.EventDatasetBase import MultiDimensionalClassificationEventDataModule, MultiDimensionalClassificationEventDataset
+
+from hepsetreg.losses.shape_losses import SHAPE_LOSSES
+from hepsetreg.training.lightning_module import EventRegressionModule
+from hepsetreg.training.shape_module import ShapeRegressionModule
 from hepsetreg.training.lightning_module import EventClassificationModule
 from hepsetreg.training.lightning_module import MultiDimensionalEventClassificationModule
 
@@ -51,7 +60,7 @@ from hepsetreg.metrics import weighted_top_k_accuracy_sum, normalised_average_ta
 from hepsetreg.binning import calculate_bin_edges, generate_token_map, unbin, frequencies
 
 #Include binning parameters in model keys for predictions
-MODEL_KEYS = ["d_model", "nhead", "num_layers", "binning"]
+MODEL_KEYS = ["model_type", "d_model", "nhead", "num_layers", "binning"]
 
 def build_model(config):
     """Builds the model architecture from a config dict (see MODEL_KEYS and
@@ -114,6 +123,22 @@ def train(config):
     )
 
     if config["model_type"] == "regression":
+
+        dm = EventDataModule(
+            config["train_path"], config["val_path"], features=config["features"], batch_size=config["batch_size"],
+        )
+
+        if config["shape_metric"] is None:
+            module = EventRegressionModule(
+                model, learning_rate=config["learning_rate"], loss_kind="mse", scheduler_fn=scheduler_fn,
+            )
+        else:
+            module = ShapeRegressionModule(
+                model, shape_metric=config["shape_metric"], shape_weight=config["shape_weight"],
+                learning_rate=config["learning_rate"], loss_kind="mse", scheduler_fn=scheduler_fn,
+            )
+
+        log_name = "event_regression"
 
     else if config["model_type"] == "classification":
 
@@ -187,14 +212,13 @@ def predict(config):
     saved = torch.load(config["stats"], map_location="cpu")
     stats, max_jets, model_config, feature_bin_edges = saved["stats"], saved["max_jets"], saved["model_config"], saved["bin_edges"]
 
+    model = build_model(model_config)
+
+    target_features = model_config["features"]["target"]
+
     if config["model_type"] == "regression":
 
-
-
-    else if config["model_type"] == "classification":
-
-        model = build_classification_model(model_config)
-        module = EventClassificationModule(model)
+        module = EventRegressionModule(model)
         # if the checkpoint was saved from a torch.compile(model)-wrapped run,
         # its keys are prefixed "_orig_mod." -- strip it so they match this
         # plain, uncompiled model's keys.
@@ -202,6 +226,55 @@ def predict(config):
         module.load_state_dict(state_dict)
 
         target_features = model_config["features"]["target"]
+        ds = EventDataset(config["data_path"], features=model_config["features"], feature_bin_edges = feature_bin_edges, stats=stats, max_jets=max_jets)
+        loader = DataLoader(ds, batch_size=config["batch_size"], shuffle=False, collate_fn=_identity_collate)
+
+        # Trainer.predict() puts the module in eval mode, disables gradients,
+        # and moves both module and batches to the accelerator -- no manual
+        # .eval()/.to(device)/no_grad()/per-batch transfer loop needed.
+        trainer = pl.Trainer(accelerator=config["accelerator"], devices=1, logger=False)
+        outputs = trainer.predict(module, dataloaders=loader)  # list of per-batch {"pred", "target"} dicts
+
+        #Continuous target values
+        continuous_targets = [torch.cat([out["target"][:,i] for out in outputs]) for i in range(len(target_features))]
+
+        #Continuous predictions
+        continuous_preds = [torch.cat([out["pred"][:,i] for out in outputs]) for i in range(len(target_features))]
+
+        #Bin the continuous values the same as the classification methods
+
+        #All events as indicies
+        indices = np.arange(len(continuous_targets[0]))
+
+        #Iterate through each target feature's individual binning
+        for i,bin_edges in enumerate(feature_bin_edges):
+
+            #Filter out indices with values outside the binning range
+            mask = ( (continuous_targets[indices,i] >= bin_edges[0]) & (continuous_targets[indices,i] < bin_edges[-1]) )
+            indices = indices[mask]
+
+        #Apply filter to both continuous arrays
+        continuous_targets = continuous_targets[indices]
+        continuous_preds = continuous_preds[indices]
+
+        #Create a new arrays to hold the binned values
+        binned_targets = np.empty(continuous_targets.shape,dtype=int)
+        binned_preds = np.empty(continuous_preds.shape,dtype=int)
+
+        #Bin the arrays according to the bin edges
+        for i,bin_edges in enumerate(feature_bin_edges):
+            binned_targets[i] = np.digitize(continuous_targets[i],bin_edges)-1
+            binned_targets[i] = np.digitize(continuous_preds[i],bin_edges)-1
+
+    else if config["model_type"] == "classification":
+
+        module = EventClassificationModule(model)
+        # if the checkpoint was saved from a torch.compile(model)-wrapped run,
+        # its keys are prefixed "_orig_mod." -- strip it so they match this
+        # plain, uncompiled model's keys.
+        state_dict = {k.replace("._orig_mod.", "."): v for k, v in checkpoint["state_dict"].items()}
+        module.load_state_dict(state_dict)
+
         ds = ClassificationEventDataset(config["data_path"], features=model_config["features"], feature_bin_edges = feature_bin_edges, stats=stats, max_jets=max_jets)
         loader = DataLoader(ds, batch_size=config["batch_size"], shuffle=False, collate_fn=_identity_collate)
 
@@ -212,28 +285,31 @@ def predict(config):
         outputs = trainer.predict(module, dataloaders=loader)  # list of per-batch {"pred", "target"} dicts
 
         #Binned target values
-        targets = [torch.cat([out["target"][i] for out in outputs]) for i in range(len(target_features))]
+        binned_targets = [torch.cat([out["target"][i] for out in outputs]) for i in range(len(target_features))]
 
         #Prediction logits (values can be outside of 0-1 range, don't represent a probability yet)
         pred_logits = [torch.cat([out["pred"][i] for out in outputs]) for i in range(len(target_features))]
 
         #Bin prediction is highest value logit index
-        preds = torch.tensor([[torch.argmax(event, dim=-1) for event in feature] for feature in pred_logits])
+        binned_preds = torch.tensor([[torch.argmax(event, dim=-1) for event in feature] for feature in pred_logits])
+
+        #Original continuous target values for peformance metrics
+        continuous_targets = [ds.continuous_target_tensor[i] for i in range(len(target_features))]
+
+        #Unbinned prediction values for comparison to continuous target values
+        continuous_preds = np.array([unbin(binned_preds[i],feature_bin_edges[i]) for i,feature in enumerate(target_features)])
 
     #Check if the classification is on a multidimensional token or not
     else if config["model_type"] == "multidimensional":
 
         token_map = generate_token_map(config)
 
-        model = build_multi_d_model(model_config)
         module = MultiDimensionalEventClassificationModule(model)
         # if the checkpoint was saved from a torch.compile(model)-wrapped run,
         # its keys are prefixed "_orig_mod." -- strip it so they match this
         # plain, uncompiled model's keys.
         state_dict = {k.replace("._orig_mod.", "."): v for k, v in checkpoint["state_dict"].items()}
         module.load_state_dict(state_dict)
-
-        target_features = model_config["features"]["target"]
 
         ds = MultiDimensionalClassificationEventDataset(
             config["data_path"], features=model_config["features"], feature_bin_edges = feature_bin_edges, token_map = token_map, stats=stats, max_jets=max_jets)
@@ -247,8 +323,8 @@ def predict(config):
         module.to(device)
 
         #Lists to hold datasets
-        targets = []
-        preds = []
+        binned_targets = []
+        binned_preds = []
         pred_logits = []
 
         #Outputs is too large to handle all at once for multidimensional tokenisation
@@ -280,11 +356,11 @@ def predict(config):
 
             #Binned target values
             batch_targets = torch.tensor([[np.argwhere(token_map == token_value)[i,0] for token_value in target_tokens] for i in range(len(target_features))]) #(num features, batch size)
-            targets.append(batch_targets.cpu())
+            binned_targets.append(batch_targets.cpu())
 
             #Bin predictions
             batch_preds = torch.tensor([[np.argwhere(token_map == token_value)[i,0] for token_value in pred_tokens] for i in range(len(target_features))]) #(num features, batch size)
-            preds.append(batch_preds.cpu())
+            binned_preds.append(batch_preds.cpu())
 
             #Same shape as feature by feature logits (scaling doesnt matter, only values relative to each other)
             #Values chosen from axes crossing the prediction - could also be done for axes crossing the target
@@ -293,14 +369,15 @@ def predict(config):
             batch_pred_logits = [torch.stack([pred_multidimensional_logits[i][token_map[*replacements[i][j]]] for i in range(len(pred_multidimensional_logits))]) for j in range(len(target_features))] #(num features, batch size, num classes)
             pred_logits.append(batch_pred_logits)
 
-        targets = torch.hstack(targets)
-        preds = torch.hstack(preds)
+        binned_targets = torch.hstack(binned_targets)
+        binned_preds = torch.hstack(binned_preds)
         pred_logits = [ torch.cat([batch_logits[i] for batch_logits in pred_logits], dim=0) for i in range(len(target_features)) ]
 
-    ##TARGET DATASETS
+        #Original continuous target values for peformance metrics
+        continuous_targets = [ds.continuous_target_tensor[i] for i in range(len(target_features))]
 
-    #Original continuous target values for peformance metrics
-    continuous_targets = [ds.continuous_target_tensor[i] for i in range(len(target_features))]
+        #Unbinned prediction values for comparison to continuous target values
+        continuous_preds = np.array([unbin(binned_preds[i],feature_bin_edges[i]) for i,feature in enumerate(target_features)])
 
     #Frequency with which each bin appears
     target_frequencies = [frequencies(targets[i],config,feature) for i,feature in enumerate(target_features)]
@@ -309,20 +386,15 @@ def predict(config):
     #Apply filter
     filtered_target_frequencies = [t_feature_freq[filter_zero_map[i]] for i,t_feature_freq in enumerate(target_frequencies)]
 
-    ##PREDICTION DATASETS
-
-    #Unbinned prediction values for comparison to continuous target values
-    unbinned_preds = np.array([unbin(preds[i],feature_bin_edges[i]) for i,feature in enumerate(target_features)])
-
     #Frequency with which each bin appears
-    pred_frequencies = [frequencies(preds[i],config,feature) for i,feature in enumerate(target_features)]
+    pred_frequencies = [frequencies(binned_preds[i],config,feature) for i,feature in enumerate(target_features)]
     #Apply the same filter as the targets
     #The predictions can have zero frequency bins without divide by zero errors
     filtered_pred_frequencies = [p_feature_freq[filter_zero_map[i]] for i,p_feature_freq in enumerate(pred_frequencies)]
 
     #Different ways of expressing the target data depending on the metric
     target_datasets = {
-        "binned" : targets,
+        "binned" : binned_targets,
         "continuous" : continuous_targets,
         "frequencies" : target_frequencies,
         "filtered frequencies" : filtered_target_frequencies,
@@ -330,27 +402,27 @@ def predict(config):
 
     #Different ways of expressing the predictions depending on the metric
     prediction_datasets = {
-        "logits" : pred_logits,
-        "binned" : preds,
-        "unbinned" : unbinned_preds,
+        #"logits" : pred_logits,
+        "binned" : binned_preds,
+        "continuous" : continuous_preds,
         "frequencies" : pred_frequencies,
         "filtered frequencies" : filtered_pred_frequencies,
     }
 
     #List of metrics to calculate and save
     performance_metrics = [
-        {"function" : lambda t, p : np.mean(np.abs(p - np.array(t)),axis=0), "name" : "mean absolute error", "targets" : "continuous", "predictions" : "unbinned","kwargs" : lambda i : {}},
+        {"function" : lambda t, p : np.mean(np.abs(p - np.array(t)),axis=0), "name" : "mean absolute error", "targets" : "continuous", "predictions" : "continuous","kwargs" : lambda i : {}},
         {"function" : metrics.accuracy_score, "name" : "accuracy", "targets" : "binned", "predictions" : "binned","kwargs" : lambda i : {}},
         {"function" : metrics.precision_score, "name" : "precision", "targets" : "binned", "predictions" : "binned", "kwargs" : lambda i : {"average" : "weighted"}},
         {"function" : metrics.recall_score, "name" : "recall", "targets" : "binned", "predictions" : "binned", "kwargs" : lambda i : {"average" : "weighted"}},
         {"function" : metrics.f1_score, "name" : "f1_score", "targets" : "binned", "predictions" : "binned", "kwargs" : lambda i : {"average" : "weighted"}},
-        {"function" : metrics.top_k_accuracy_score, "name" : "top 2 accuracy", "targets" : "binned", "predictions" : "logits", "kwargs" : lambda i : {"k" : 2, "labels" : np.arange(len(pred_logits[i][0]))}},
+        #{"function" : metrics.top_k_accuracy_score, "name" : "top 2 accuracy", "targets" : "binned", "predictions" : "logits", "kwargs" : lambda i : {"k" : 2, "labels" : np.arange(len(pred_logits[i][0]))}},
         {"function" : lambda t, p : scipy.stats.chisquare(p,t).statistic/(len(t)-1), "name" : "reduced scipy_chi2", "targets" : "filtered frequencies", "predictions" : "filtered frequencies", "kwargs" : lambda i : {}},
         {"function" : ks_binned, "name" : "kolmogorov-smirnov", "targets" : "continuous", "predictions" : "frequencies", "kwargs" : lambda i : {"bin_edges" : feature_bin_edges[i]}},
         {"function" : lambda t, p : np.sum(scipy.special.kl_div(p,t)), "name" : "kullback-leibler", "targets" : "filtered frequencies", "predictions" : "filtered frequencies", "kwargs" : lambda i : {}},
-        {"function" : weighted_top_k_accuracy_sum, "name" : "weighted top k accuracy sum", "targets" : "binned", "predictions" : "logits", "kwargs" : lambda i : {}},
-        {"function" : normalised_average_target_rank, "name" : "normalised average target rank", "targets" : "binned", "predictions" : "logits", "kwargs" : lambda i : {}},
-        {"function" : scipy.stats.wasserstein_distance, "name" : "wasserstein distance", "targets" : "continuous", "predictions" : "unbinned", "kwargs" : lambda i : {}},
+        #{"function" : weighted_top_k_accuracy_sum, "name" : "weighted top k accuracy sum", "targets" : "binned", "predictions" : "logits", "kwargs" : lambda i : {}},
+        #{"function" : normalised_average_target_rank, "name" : "normalised average target rank", "targets" : "binned", "predictions" : "logits", "kwargs" : lambda i : {}},
+        {"function" : scipy.stats.wasserstein_distance, "name" : "wasserstein distance", "targets" : "continuous", "predictions" : "continuous", "kwargs" : lambda i : {}},
     ]
 
     #Save performance metrics to a file instead of cluttering with too many print statements
@@ -372,11 +444,13 @@ def predict(config):
     # arr.targets.ttbar_mass, arr.predictions.ttbar_mass
     # .contiguous(): a column slice of a 2D tensor is a strided,
     # non-contiguous view, which pyarrow rejects with "ndarray is not contiguous"
-    target_fields = {name: ak.Array(targets[i].contiguous().numpy()) for i, name in enumerate(target_features)}
-    pred_fields = {name: ak.Array(preds[i].contiguous().numpy()) for i, name in enumerate(target_features)}
+    binned_target_fields = {name: ak.Array(binned_targets[i].contiguous().numpy()) for i, name in enumerate(target_features)}
+    binned_pred_fields = {name: ak.Array(binned_preds[i].contiguous().numpy()) for i, name in enumerate(target_features)}
     continuous_target_fields = {name: ak.Array(continuous_targets[i].contiguous().numpy()) for i, name in enumerate(target_features)}
+    continuous_pred_fields = {name: ak.Array(continuous_preds[i].contiguous().numpy()) for i, name in enumerate(target_features)}
 
-    out = ak.zip({"targets": ak.zip(target_fields), "predictions": ak.zip(pred_fields), "continuous_targets": ak.zip(continuous_target_fields)}, depth_limit=1)
+    out = ak.zip({"binned_targets": ak.zip(target_fields), "binned_predictions": ak.zip(pred_fields),
+        "continuous_targets": ak.zip(continuous_target_fields), "continuous_predictions": ak.zip(continuous_prediction_fields)}, depth_limit=1)
     ak.to_parquet(out, config["output"])
     print(f"saved predictions to {config['output']}")
 
