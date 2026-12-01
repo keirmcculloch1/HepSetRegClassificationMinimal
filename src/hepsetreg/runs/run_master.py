@@ -273,6 +273,28 @@ def train(config):
     features = config["features"]
     feature_bin_edges = [calculate_bin_edges(config,target_feature) for target_feature in features["target"]]
 
+    if config["model_type"] == "regression":
+
+    else if config["model_type"] == "multifeature":
+
+        dm = ClassificationEventDataModule(
+            config["train_path"], config["val_path"], features=config["features"], feature_bin_edges = feature_bin_edges, batch_size=config["batch_size"]
+        )
+
+        model = build_classification_model(config)
+        if config["compile_model"]:
+            model = torch.compile(model)
+        # halve the learning rate when val_loss stops improving
+        scheduler_fn = lambda optimizer: torch.optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer, factor=0.5, patience=config["lr_patience"],
+        )
+
+        module = EventClassificationModule(
+            model, learning_rate=config["learning_rate"], scheduler_fn=scheduler_fn,
+        )
+
+        log_name = "event_classification"
+
     #Check if the classification is on a multidimensional token or not
     else if config["model_type"] == "multidimensional":
 
@@ -295,26 +317,6 @@ def train(config):
         )
 
         log_name = "multidimensional_event_classification"
-
-    else:
-
-        dm = ClassificationEventDataModule(
-            config["train_path"], config["val_path"], features=config["features"], feature_bin_edges = feature_bin_edges, batch_size=config["batch_size"]
-        )
-
-        model = build_classification_model(config)
-        if config["compile_model"]:
-            model = torch.compile(model)
-        # halve the learning rate when val_loss stops improving
-        scheduler_fn = lambda optimizer: torch.optim.lr_scheduler.ReduceLROnPlateau(
-            optimizer, factor=0.5, patience=config["lr_patience"],
-        )
-
-        module = EventClassificationModule(
-            model, learning_rate=config["learning_rate"], scheduler_fn=scheduler_fn,
-        )
-
-        log_name = "event_classification"
 
     # stop once val_loss hasn't improved for early_stop_patience epochs, and
     # keep the best-val_loss checkpoint rather than the last one
@@ -360,6 +362,39 @@ def predict(config):
     checkpoint = torch.load(config["checkpoint"], map_location="cpu", weights_only=False)
     saved = torch.load(config["stats"], map_location="cpu")
     stats, max_jets, model_config, feature_bin_edges = saved["stats"], saved["max_jets"], saved["model_config"], saved["bin_edges"]
+
+    if config["model_type"] == "regression":
+
+
+
+    else if config["model_type"] == "multifeature":
+
+        model = build_classification_model(model_config)
+        module = EventClassificationModule(model)
+        # if the checkpoint was saved from a torch.compile(model)-wrapped run,
+        # its keys are prefixed "_orig_mod." -- strip it so they match this
+        # plain, uncompiled model's keys.
+        state_dict = {k.replace("._orig_mod.", "."): v for k, v in checkpoint["state_dict"].items()}
+        module.load_state_dict(state_dict)
+
+        target_features = model_config["features"]["target"]
+        ds = ClassificationEventDataset(config["data_path"], features=model_config["features"], feature_bin_edges = feature_bin_edges, stats=stats, max_jets=max_jets)
+        loader = DataLoader(ds, batch_size=config["batch_size"], shuffle=False, collate_fn=_identity_collate)
+
+        # Trainer.predict() puts the module in eval mode, disables gradients,
+        # and moves both module and batches to the accelerator -- no manual
+        # .eval()/.to(device)/no_grad()/per-batch transfer loop needed.
+        trainer = pl.Trainer(accelerator=config["accelerator"], devices=1, logger=False)
+        outputs = trainer.predict(module, dataloaders=loader)  # list of per-batch {"pred", "target"} dicts
+
+        #Binned target values
+        targets = [torch.cat([out["target"][i] for out in outputs]) for i in range(len(target_features))]
+
+        #Prediction logits (values can be outside of 0-1 range, don't represent a probability yet)
+        pred_logits = [torch.cat([out["pred"][i] for out in outputs]) for i in range(len(target_features))]
+
+        #Bin prediction is highest value logit index
+        preds = torch.tensor([[torch.argmax(event, dim=-1) for event in feature] for feature in pred_logits])
 
     #Check if the classification is on a multidimensional token or not
     else if config["model_type"] == "multidimensional":
@@ -437,35 +472,6 @@ def predict(config):
         targets = torch.hstack(targets)
         preds = torch.hstack(preds)
         pred_logits = [ torch.cat([batch_logits[i] for batch_logits in pred_logits], dim=0) for i in range(len(target_features)) ]
-
-    else:
-
-        model = build_classification_model(model_config)
-        module = EventClassificationModule(model)
-        # if the checkpoint was saved from a torch.compile(model)-wrapped run,
-        # its keys are prefixed "_orig_mod." -- strip it so they match this
-        # plain, uncompiled model's keys.
-        state_dict = {k.replace("._orig_mod.", "."): v for k, v in checkpoint["state_dict"].items()}
-        module.load_state_dict(state_dict)
-
-        target_features = model_config["features"]["target"]
-        ds = ClassificationEventDataset(config["data_path"], features=model_config["features"], feature_bin_edges = feature_bin_edges, stats=stats, max_jets=max_jets)
-        loader = DataLoader(ds, batch_size=config["batch_size"], shuffle=False, collate_fn=_identity_collate)
-
-        # Trainer.predict() puts the module in eval mode, disables gradients,
-        # and moves both module and batches to the accelerator -- no manual
-        # .eval()/.to(device)/no_grad()/per-batch transfer loop needed.
-        trainer = pl.Trainer(accelerator=config["accelerator"], devices=1, logger=False)
-        outputs = trainer.predict(module, dataloaders=loader)  # list of per-batch {"pred", "target"} dicts
-
-        #Binned target values
-        targets = [torch.cat([out["target"][i] for out in outputs]) for i in range(len(target_features))]
-
-        #Prediction logits (values can be outside of 0-1 range, don't represent a probability yet)
-        pred_logits = [torch.cat([out["pred"][i] for out in outputs]) for i in range(len(target_features))]
-
-        #Bin prediction is highest value logit index
-        preds = torch.tensor([[torch.argmax(event, dim=-1) for event in feature] for feature in pred_logits])
 
     ##TARGET DATASETS
 
