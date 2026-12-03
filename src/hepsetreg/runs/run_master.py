@@ -133,8 +133,6 @@ def train(config):
                 learning_rate=config["learning_rate"], loss_kind="mse", scheduler_fn=scheduler_fn,
             )
 
-        log_name = "event_regression"
-
     elif config["model_type"] == "classification":
 
         dm = ClassificationEventDataModule(
@@ -144,8 +142,6 @@ def train(config):
         module = EventClassificationModule(
             model, learning_rate=config["learning_rate"], scheduler_fn=scheduler_fn,
         )
-
-        log_name = "event_classification"
 
     #Check if the classification is on a multidimensional token or not
     elif config["model_type"] == "multidimensional":
@@ -160,7 +156,7 @@ def train(config):
             model, learning_rate=config["learning_rate"], scheduler_fn=scheduler_fn,
         )
 
-        log_name = "multidimensional_event_classification"
+    log_name = "event_" + config["model_type"]
 
     # stop once val_loss hasn't improved for early_stop_patience epochs, and
     # keep the best-val_loss checkpoint rather than the last one
@@ -230,11 +226,24 @@ def predict(config):
         trainer = pl.Trainer(accelerator=config["accelerator"], devices=1, logger=False)
         outputs = trainer.predict(module, dataloaders=loader)  # list of per-batch {"pred", "target"} dicts
 
-        #Continuous target values
-        continuous_targets = torch.stack([torch.cat([out["target"][:,i] for out in outputs]) for i in range(len(target_features))])
+        #Continuous target values (scaled)
+        continuous_targets_scaled = torch.stack([torch.cat([out["target"][:,i] for out in outputs]) for i in range(len(target_features))])
 
-        #Continuous predictions
-        continuous_preds = torch.stack([torch.cat([out["pred"][:,i] for out in outputs]) for i in range(len(target_features))])
+        #Continuous predictions (scaled)
+        continuous_preds_scaled = torch.stack([torch.cat([out["pred"][:,i] for out in outputs]) for i in range(len(target_features))])
+
+        #Load stats to unscale continuous values
+        t_mean, t_std = stats["target"]
+        t_mean, t_std = torch.as_tensor(t_mean), torch.as_tensor(t_std)
+
+        #Create unscaled tensors to fill
+        continuous_targets = torch.empty(continuous_targets_scaled.shape)
+        continuous_preds = torch.empty(continuous_targets_scaled.shape)
+
+        #Calculate unscaled tensor values
+        for i in range(len(t_mean)):
+            continuous_targets[i] = continuous_targets_scaled[i] * (t_std[i] + 1e-8) + t_mean[i]
+            continuous_preds[i] = continuous_preds_scaled[i] * (t_std[i] + 1e-8) + t_mean[i]
 
         #Bin the continuous values the same as the classification methods
 
@@ -253,13 +262,21 @@ def predict(config):
         continuous_preds = continuous_preds[:,indices]
 
         #Create a new arrays to hold the binned values
-        binned_targets = np.empty(continuous_targets.shape,dtype=int)
-        binned_preds = np.empty(continuous_preds.shape,dtype=int)
+        binned_targets = torch.empty(continuous_targets.shape,dtype=int)
+        binned_preds = torch.empty(continuous_preds.shape,dtype=int)
 
         #Bin the arrays according to the bin edges
         for i,bin_edges in enumerate(feature_bin_edges):
-            binned_targets[i] = np.digitize(continuous_targets[i],bin_edges)-1
-            binned_targets[i] = np.digitize(continuous_preds[i],bin_edges)-1
+            binned_targets[i] = torch.bucketize(continuous_targets[i],torch.from_numpy(bin_edges),right=True)-1
+            binned_preds[i] = torch.bucketize(continuous_preds[i],torch.from_numpy(bin_edges),right=True)-1
+
+        #Any predictions outside the binning range are moved to the first/last bin
+        for i,bin_edges in enumerate(feature_bin_edges):
+
+            highest_bin = len(bin_edges)-2
+
+            binned_preds[i][binned_preds[i] == -1] = 0
+            binned_preds[i][binned_preds[i] == highest_bin+1] = highest_bin
 
     elif config["model_type"] == "classification":
 
@@ -292,7 +309,7 @@ def predict(config):
         continuous_targets = [ds.continuous_target_tensor[i] for i in range(len(target_features))]
 
         #Unbinned prediction values for comparison to continuous target values
-        continuous_preds = np.array([unbin(binned_preds[i],feature_bin_edges[i]) for i,feature in enumerate(target_features)])
+        continuous_preds = torch.tensor([unbin(binned_preds[i],feature_bin_edges[i]) for i,feature in enumerate(target_features)])
 
     #Check if the classification is on a multidimensional token or not
     elif config["model_type"] == "multidimensional":
@@ -372,7 +389,7 @@ def predict(config):
         continuous_targets = [ds.continuous_target_tensor[i] for i in range(len(target_features))]
 
         #Unbinned prediction values for comparison to continuous target values
-        continuous_preds = np.array([unbin(binned_preds[i],feature_bin_edges[i]) for i,feature in enumerate(target_features)])
+        continuous_preds = torch.tensor([unbin(binned_preds[i],feature_bin_edges[i]) for i,feature in enumerate(target_features)])
 
     #Frequency with which each bin appears
     target_frequencies = [frequencies(binned_targets[i],config,feature) for i,feature in enumerate(target_features)]
@@ -406,7 +423,7 @@ def predict(config):
 
     #List of metrics to calculate and save
     performance_metrics = [
-        {"function" : lambda t, p : np.mean(np.abs(p - np.array(t)),axis=0), "name" : "mean absolute error", "targets" : "continuous", "predictions" : "continuous","kwargs" : lambda i : {}},
+        {"function" : lambda t, p : torch.mean(torch.abs(p - torch.tensor(t)),dim=0), "name" : "mean absolute error", "targets" : "continuous", "predictions" : "continuous","kwargs" : lambda i : {}},
         {"function" : metrics.accuracy_score, "name" : "accuracy", "targets" : "binned", "predictions" : "binned","kwargs" : lambda i : {}},
         {"function" : metrics.precision_score, "name" : "precision", "targets" : "binned", "predictions" : "binned", "kwargs" : lambda i : {"average" : "weighted"}},
         {"function" : metrics.recall_score, "name" : "recall", "targets" : "binned", "predictions" : "binned", "kwargs" : lambda i : {"average" : "weighted"}},
@@ -444,8 +461,8 @@ def predict(config):
     continuous_target_fields = {name: ak.Array(continuous_targets[i].contiguous().numpy()) for i, name in enumerate(target_features)}
     continuous_pred_fields = {name: ak.Array(continuous_preds[i].contiguous().numpy()) for i, name in enumerate(target_features)}
 
-    out = ak.zip({"binned_targets": ak.zip(target_fields), "binned_predictions": ak.zip(pred_fields),
-        "continuous_targets": ak.zip(continuous_target_fields), "continuous_predictions": ak.zip(continuous_prediction_fields)}, depth_limit=1)
+    out = ak.zip({"binned_targets": ak.zip(binned_target_fields), "binned_predictions": ak.zip(binned_pred_fields),
+        "continuous_targets": ak.zip(continuous_target_fields), "continuous_predictions": ak.zip(continuous_pred_fields)}, depth_limit=1)
     ak.to_parquet(out, config["output"])
     print(f"saved predictions to {config['output']}")
 
