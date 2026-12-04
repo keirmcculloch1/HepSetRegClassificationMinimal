@@ -435,6 +435,7 @@ def predict(config):
         #{"function" : weighted_top_k_accuracy_sum, "name" : "weighted top k accuracy sum", "targets" : "binned", "predictions" : "logits", "kwargs" : lambda i : {}},
         #{"function" : normalised_average_target_rank, "name" : "normalised average target rank", "targets" : "binned", "predictions" : "logits", "kwargs" : lambda i : {}},
         {"function" : scipy.stats.wasserstein_distance, "name" : "wasserstein distance", "targets" : "continuous", "predictions" : "continuous", "kwargs" : lambda i : {}},
+        {"function" : metrics.r2_score, "name" : "r2_score", "targets" : "continuous", "predictions" : "continuous", "kwargs" : lambda i : {}},
     ]
 
     #Save performance metrics to a file instead of cluttering with too many print statements
