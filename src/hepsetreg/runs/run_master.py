@@ -147,6 +147,7 @@ def train(config):
     #Check if the classification is on a multidimensional token or not
     elif config["model_type"] == "multidimensional" or config["model_type"] == "multidimensional_oll":
 
+        #Mapping from bin indices to token value
         token_map = generate_token_map(config)
 
         dm = MultiDimensionalClassificationEventDataModule(
@@ -323,6 +324,7 @@ def predict(config):
     #Check if the classification is on a multidimensional token or not
     elif config["model_type"] == "multidimensional" or config["model_type"] == "multidimensional_oll":
 
+        #Mapping from bin indices to token value
         token_map = generate_token_map(config)
 
         if config["model_type"] == "multidimensional_oll":
@@ -350,7 +352,7 @@ def predict(config):
         #Lists to hold datasets
         binned_targets = []
         binned_preds = []
-        pred_logits = []
+        ###pred_logits = []
 
         #Outputs is too large to handle all at once for multidimensional tokenisation
         #Calculate datasets batch by batch, discarding unecessary data to save memory
@@ -390,13 +392,13 @@ def predict(config):
             #Same shape as feature by feature logits (scaling doesnt matter, only values relative to each other)
             #Values chosen from axes crossing the prediction - could also be done for axes crossing the target
             #Lose most of the logit data
-            replacements = [[[slice(None) if i == j else x for i, x in enumerate(event)] for j in range(len(event))] for event in np.squeeze(event_led_preds,2)]
-            batch_pred_logits = [torch.stack([pred_multidimensional_logits[i][token_map[*replacements[i][j]]] for i in range(len(pred_multidimensional_logits))]) for j in range(len(target_features))] #(num features, batch size, num classes)
-            pred_logits.append(batch_pred_logits)
+            ###replacements = [[[slice(None) if i == j else x for i, x in enumerate(event)] for j in range(len(event))] for event in np.squeeze(event_led_preds,2)]
+            ###batch_pred_logits = [torch.stack([pred_multidimensional_logits[i][token_map[*replacements[i][j]]] for i in range(len(pred_multidimensional_logits))]) for j in range(len(target_features))] #(num features, batch size, num classes)
+            ###pred_logits.append(batch_pred_logits)
 
         binned_targets = torch.hstack(binned_targets)
         binned_preds = torch.hstack(binned_preds)
-        pred_logits = [ torch.cat([batch_logits[i] for batch_logits in pred_logits], dim=0) for i in range(len(target_features)) ]
+        ###pred_logits = [ torch.cat([batch_logits[i] for batch_logits in pred_logits], dim=0) for i in range(len(target_features)) ]
 
         #Original continuous target values for peformance metrics
         continuous_targets = [ds.continuous_target_tensor[i] for i in range(len(target_features))]
