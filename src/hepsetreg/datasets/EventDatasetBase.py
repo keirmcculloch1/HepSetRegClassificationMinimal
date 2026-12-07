@@ -530,6 +530,9 @@ class MultiDimensionalClassificationEventDataset(Dataset):
         #Explicitly convert to an integer type
         self.target_tensor = (torch.from_numpy(token_target_arr)).to(torch.int64)
 
+        #Keep the seperately binned values
+        self.binned_target_tensor = (torch.from_numpy(binned_target_arr)).to(torch.int64)
+
         #Keep the continuous values
         self.continuous_target_tensor = torch.from_numpy(np.transpose(target_arr))
 

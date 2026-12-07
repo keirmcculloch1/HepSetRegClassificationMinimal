@@ -222,10 +222,10 @@ class MultiDimensionalOLLEventClassificationModule(pl.LightningModule):
         self.save_hyperparameters(ignore=["model", "scheduler_fn"])
 
         #Save token shape as a tensor
-        shape_tensor = torch.tensor(token_shape)
+        shape_tensor = torch.tensor(token_shape, dtype=torch.long)
 
         #Strides: the numbers you have to floor divide by to get the distance along each dimension/feature
-        strides = torch.empty(len(token_shape))
+        strides = torch.empty(len(token_shape), dtype=torch.long)
 
         #Calculate strides
         strides[-1] = 1
@@ -237,6 +237,16 @@ class MultiDimensionalOLLEventClassificationModule(pl.LightningModule):
 
     def forward(self, batch):
         return self.model(batch)
+
+    def logits_to_bins(self,logits):
+        #Token value is highest logit
+        tokens = torch.argmax(logits, dim=-1)
+
+        #Move shape and strides to cpu as tokens is on the cpu
+        token_shape = self.token_shape.cpu()
+        strides = self.strides.cpu()
+
+        return ((tokens[..., None] // strides) % token_shape).T
 
     def multidimensional_oll(self,logits,targets,k):
 
