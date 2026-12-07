@@ -19,6 +19,8 @@ import torch.nn as nn
 
 import numpy as np
 
+import torch.nn.functional as F
+
 #Causes circular import issue atm - therefore defined again in this file
 #Should put these functions in a seperate file at some point
 
@@ -172,6 +174,98 @@ class MultiDimensionalEventClassificationModule(pl.LightningModule):
         preds = self.model(batch)
 
         loss = self.loss_fn(preds, batch["target"])
+        
+        self.log(
+            f"{stage}_loss", loss,
+            on_step=(stage == "train"), on_epoch=True, prog_bar=True,
+            batch_size=batch["target"].shape[0],
+        )
+        return loss
+
+    def training_step(self, batch, batch_idx):
+        return self._shared_step(batch, "train")
+
+    def validation_step(self, batch, batch_idx):
+        return self._shared_step(batch, "val")
+
+    def predict_step(self, batch, batch_idx):
+        """Returns the (still z-scored) prediction and target for one batch,
+        moved to CPU. The run_*.py predict() functions concatenate these
+        across all batches from Trainer.predict()'s returned list, then
+        unscale once at the end -- Trainer.predict() already handles model
+        eval-mode, no_grad, and per-batch device transfer, so there's no
+        manual loop or .to(device) needed on the caller's side."""
+        pred = self.model(batch)
+        #Preds is a tuple so iterate through each sub-tensor to apply .cpu()
+        return {"pred": pred.cpu(), "target": batch["target"].cpu()}
+
+    def configure_optimizers(self):
+        optimizer = torch.optim.AdamW(self.parameters(), lr=self.learning_rate,
+                                      weight_decay=self.weight_decay,
+                                      fused=True)  # Requires PyTorch 2.0+ and CUDA)
+        if self.scheduler_fn is None:
+            return optimizer
+        scheduler = self.scheduler_fn(optimizer)
+        return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, "monitor": "val_loss"}}
+
+class MultiDimensionalOLLEventClassificationModule(pl.LightningModule):
+    def __init__(self, model, token_shape, learning_rate=1e-3, weight_decay=0.0, scheduler_fn=None):
+        super().__init__()
+        self.model = model
+
+        #Loss function is cross entropy loss only
+        self.loss_fn = nn.CrossEntropyLoss()
+
+        self.learning_rate = learning_rate
+        self.weight_decay = weight_decay
+        self.scheduler_fn = scheduler_fn  # optimizer -> LR scheduler, or None for a constant LR
+        self.save_hyperparameters(ignore=["model", "scheduler_fn"])
+        
+        #Save token shapes
+        self.token_shape = token_shape
+
+    def forward(self, batch):
+        return self.model(batch)
+
+    def multidimensional_oll(self,logits,targets,k,shape):
+
+        event_losses = []
+
+        #Convert logits to probabilities
+        prediction_probabilities = F.softmax(logits, dim=-1)
+
+        #Find the top k predictions for each event
+        tkp_vals, tkp_indices = torch.topk(prediction_probabilities, k=k, dim=-1)
+
+        for i,token_values in enumerate(tkp_indices):
+
+            #One minus the probabilities
+            one_minus_prob = torch.clamp(1.0 - tkp_vals[i], min=1e-7)
+
+            #Bin indices for the top predictions
+            bin_indices = torch.stack(torch.unravel_index(token_values,shape)).T
+
+            #Bin indices of the target value
+            target_indices = torch.stack(torch.unravel_index(targets[i],shape))
+
+            #Weights are the distances across bin space
+            weights = torch.sqrt(torch.sum((bin_indices-target_indices)**2,dim=-1))
+
+            #Append loss to be averaged
+            event_losses.append(-torch.sum(torch.log(one_minus_prob) * weights, dim=-1))
+
+        return torch.stack(event_losses).mean()
+
+    def _shared_step(self, batch, stage):
+        preds = self.model(batch)
+
+        loss = self.loss_fn(preds, batch["target"])
+
+        #Check top 25 logits unless the sqrt of the number of tokens is less than 25
+        k = min(25, int(np.sqrt(np.prod(self.token_shape))))
+
+        #Add multidimensional OLL to overall loss
+        loss += self.multidimensional_oll(preds,batch["target"],k,self.token_shape)
         
         self.log(
             f"{stage}_loss", loss,

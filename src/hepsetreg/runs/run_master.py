@@ -44,6 +44,7 @@ from hepsetreg.training.lightning_module import EventRegressionModule
 from hepsetreg.training.shape_module import ShapeRegressionModule
 from hepsetreg.training.lightning_module import EventClassificationModule
 from hepsetreg.training.lightning_module import MultiDimensionalEventClassificationModule
+from hepsetreg.training.lightning_module import MultiDimensionalOLLEventClassificationModule
 
 import sklearn.metrics as metrics
 
@@ -84,7 +85,7 @@ def build_model(config):
         head = ClassificationHead(d_model=config["d_model"], classes_per_feature=classes_per_feature)
         return EventClassifier(backbone, head)
 
-    elif config["model_type"] == "multidimensional":
+    elif config["model_type"] == "multidimensional" or config["model_type"] == "multidimensional_oll":
 
         #Create a list of the number of classes for each feature
         #Eg. if you target ttbar_mass and ttbar_pt with 100 classes for each it would be (100,100)
@@ -144,7 +145,7 @@ def train(config):
         )
 
     #Check if the classification is on a multidimensional token or not
-    elif config["model_type"] == "multidimensional":
+    elif config["model_type"] == "multidimensional" or config["model_type"] == "multidimensional_oll":
 
         token_map = generate_token_map(config)
 
@@ -152,9 +153,17 @@ def train(config):
             config["train_path"], config["val_path"], features=config["features"], feature_bin_edges = feature_bin_edges, token_map = token_map, batch_size=config["batch_size"]
         )
 
-        module = MultiDimensionalEventClassificationModule(
-            model, learning_rate=config["learning_rate"], scheduler_fn=scheduler_fn,
-        )
+        if config["model_type"] == "multidimensional_oll":
+
+            module = MultiDimensionalOLLEventClassificationModule(
+                model, learning_rate=config["learning_rate"], scheduler_fn=scheduler_fn, token_shape=token_map.shape
+            )
+
+        else:
+
+            module = MultiDimensionalEventClassificationModule(
+                model, learning_rate=config["learning_rate"], scheduler_fn=scheduler_fn,
+            )
 
     log_name = "event_" + config["model_type"]
 
@@ -312,11 +321,15 @@ def predict(config):
         continuous_preds = torch.tensor([unbin(binned_preds[i],feature_bin_edges[i]) for i,feature in enumerate(target_features)])
 
     #Check if the classification is on a multidimensional token or not
-    elif config["model_type"] == "multidimensional":
+    elif config["model_type"] == "multidimensional" or config["model_type"] == "multidimensional_oll":
 
         token_map = generate_token_map(config)
 
-        module = MultiDimensionalEventClassificationModule(model)
+        if config["model_type"] == "multidimensional_oll":
+            module = MultiDimensionalOLLEventClassificationModule(model, token_shape=token_map.shape)
+        else:
+            module = MultiDimensionalEventClassificationModule(model)
+
         # if the checkpoint was saved from a torch.compile(model)-wrapped run,
         # its keys are prefixed "_orig_mod." -- strip it so they match this
         # plain, uncompiled model's keys.
