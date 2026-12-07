@@ -229,32 +229,39 @@ class MultiDimensionalOLLEventClassificationModule(pl.LightningModule):
 
     def multidimensional_oll(self,logits,targets,k,shape):
 
-        event_losses = []
+        #Find the top k predictions for each event
+        topk_logits, topk_indices = torch.topk(logits, k=k, dim=-1)
 
         #Convert logits to probabilities
-        prediction_probabilities = F.softmax(logits, dim=-1)
+        topk_probs = F.softmax(topk_logits, dim=-1)
 
-        #Find the top k predictions for each event
-        tkp_vals, tkp_indices = torch.topk(prediction_probabilities, k=k, dim=-1)
+        #Token shape as a tensor
+        shape_tensor = torch.tensor(shape, device=logits.device)
 
-        for i,token_values in enumerate(tkp_indices):
+        #The numbers you have to modulo by to get the distance along each dimension/feature
+        strides = torch.empty(len(shape), dtype=torch.long, device=logits.device)
 
-            #One minus the probabilities
-            one_minus_prob = torch.clamp(1.0 - tkp_vals[i], min=1e-7)
+        #Calculate strides
+        strides[-1] = 1
+        strides[:-1] = torch.cumprod(shape_tensor.flip(0)[:-1],dim=0).flip(0)
 
-            #Bin indices for the top predictions
-            bin_indices = torch.stack(torch.unravel_index(token_values,shape)).T
+        #Convert the prediction tokens to their coordinates in the bin space
+        pred_coords = (topk_indices[..., None] // strides) % shape_tensor
 
-            #Bin indices of the target value
-            target_indices = torch.stack(torch.unravel_index(targets[i],shape))
+        #Conver the target tokens to their coordinates in the bin space
+        target_coords = (targets[:, None] // strides) % shape_tensor
 
-            #Weights are the distances across bin space
-            weights = torch.sqrt(torch.sum((bin_indices-target_indices)**2,dim=-1))
+        #Calculate the distance 
+        weights = torch.linalg.vector_norm((pred_coords - target_coords[:, None, :]).float(),dim=-1)
 
-            #Append loss to be averaged
-            event_losses.append(-torch.sum(torch.log(one_minus_prob) * weights, dim=-1))
+        #One minus the probability
+        one_minus_prob = torch.clamp(1.0 - topk_probs,min=1e-7)
 
-        return torch.stack(event_losses).mean()
+        #Calculate loss for each event
+        losses = -(torch.log(one_minus_prob) * weights).sum(dim=-1)
+
+        #Average losses over all events
+        return losses.mean()
 
     def _shared_step(self, batch, stage):
         preds = self.model(batch)
