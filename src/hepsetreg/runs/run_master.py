@@ -343,35 +343,15 @@ def predict(config):
 
         loader = DataLoader(ds, batch_size=config["batch_size"], shuffle=False, collate_fn=_identity_collate)
 
-        #Manually set up devices instead of using pl.Trainer
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        
-        module.eval()
-        module.to(device)
+        # Trainer.predict() puts the module in eval mode, disables gradients,
+        # and moves both module and batches to the accelerator -- no manual
+        # .eval()/.to(device)/no_grad()/per-batch transfer loop needed.
+        trainer = pl.Trainer(accelerator=config["accelerator"], devices=1, logger=False)
+        outputs = trainer.predict(module, dataloaders=loader)  # list of per-batch {"pred", "target"} dicts
 
-        #Lists to hold datasets
-        binned_targets = []
-        binned_preds = []
-        ###pred_logits = []
-
-        #Outputs is too large to handle all at once for multidimensional tokenisation
-        #Calculate datasets batch by batch, discarding unecessary data to save memory
-        for batch in loader:
-
-            #Move batch
-            batch = move_to_device(batch, device)
-
-            #Get outputs for only the batch
-            with torch.no_grad():
-                outputs = module.predict_step(batch, 0)
-
-            #Don't save the full logits to an array, only deal with a single batch at a time, the entire array is too large to hold in memory
-            pred_multidimensional_logits = outputs["pred"] #(batch size, num tokens)
-
-            binned_preds.append(module.logits_to_bins(pred_multidimensional_logits))
+        binned_preds = [torch.cat([out["pred"][i] for out in outputs]) for i in range(len(target_features))]
 
         binned_targets = ds.binned_target_tensor
-        binned_preds = torch.hstack(binned_preds)
 
         #Original continuous target values for peformance metrics
         continuous_targets = [ds.continuous_target_tensor[i] for i in range(len(target_features))]

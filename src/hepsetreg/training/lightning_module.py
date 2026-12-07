@@ -305,8 +305,16 @@ class MultiDimensionalOLLEventClassificationModule(pl.LightningModule):
         unscale once at the end -- Trainer.predict() already handles model
         eval-mode, no_grad, and per-batch device transfer, so there's no
         manual loop or .to(device) needed on the caller's side."""
-        pred = self.model(batch)
-        #Preds is a tuple so iterate through each sub-tensor to apply .cpu()
+        #Get token logits
+        logits = self.model(batch)
+
+        #Find predicted token
+        tokens = torch.argmax(logits, dim=-1)
+
+        #Convert to bin space / coords
+        pred = ((tokens[..., None] // self.strides) % self.token_shape).T
+
+        #Return the bin values instead of the (massive) logit tensor
         return {"pred": pred.cpu(), "target": batch["target"].cpu()}
 
     def configure_optimizers(self):
