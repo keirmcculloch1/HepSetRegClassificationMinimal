@@ -231,9 +231,15 @@ class MultiDimensionalOLLEventClassificationModule(pl.LightningModule):
         strides[-1] = 1
         strides[:-1] = torch.cumprod(shape_tensor.flip(0)[:-1],dim=0).flip(0)
 
-        #Save the variables in a way that will mean lightning moves them to the correct devices
+        """#Save the variables in a way that will mean lightning moves them to the correct devices
         self.register_buffer("token_shape", shape_tensor)
-        self.register_buffer("strides", strides)
+        self.register_buffer("strides", strides)"""
+
+        token_ids = torch.arange(torch.prod(shape_tensor),dtype=torch.long)
+
+        coords_table = ((token_ids[:, None] // strides)% shape_tensor)
+
+        self.register_buffer("coords_table", coords_table)
 
     def forward(self, batch):
         return self.model(batch)
@@ -247,19 +253,23 @@ class MultiDimensionalOLLEventClassificationModule(pl.LightningModule):
         topk_probs = F.softmax(topk_logits, dim=-1)
 
         #Convert the prediction tokens to their coordinates in the bin space
-        pred_coords = (topk_indices[..., None] // self.strides) % self.token_shape
+        ###pred_coords = (topk_indices[..., None] // self.strides) % self.token_shape
+        pred_coords = self.coords_table[topk_indices]
 
-        #Conver the target tokens to their coordinates in the bin space
-        target_coords = (targets[:, None] // self.strides) % self.token_shape
+        #Transpose the targets to be event-led
+        target_coords = targets.T
 
-        #Calculate the distance 
-        weights = torch.linalg.vector_norm((pred_coords - target_coords[:, None, :]).float(),dim=-1)
+        #Difference between predicted and target bin coords
+        diff = pred_coords - target_coords[:, None, :]
+
+        #Calculate the distance squared (square root adds complexity for little gain)
+        weights = weights = diff.float().square().sum(dim=-1)
 
         #One minus the probability
         one_minus_prob = torch.clamp(1.0 - topk_probs,min=1e-7)
 
         #Calculate loss for each event
-        losses = -(torch.log(one_minus_prob) * weights).sum(dim=-1)
+        losses = -(torch.log(one_minus_prob) * weights).mean(dim=-1)
 
         #Average losses over all events
         return losses.mean()
@@ -269,11 +279,11 @@ class MultiDimensionalOLLEventClassificationModule(pl.LightningModule):
 
         loss = self.loss_fn(preds, batch["target"])
 
-        #Check top 25 logits unless the sqrt of the number of tokens is less than 25
-        k = min(25, int(torch.sqrt(torch.prod(self.token_shape))))
+        #Check top 25 logits
+        k = 25
 
         #Add multidimensional OLL to overall loss
-        loss += self.multidimensional_oll(preds,batch["target"],k)
+        loss += self.multidimensional_oll(preds,batch["binned_target"],k)
         
         self.log(
             f"{stage}_loss", loss,
@@ -302,7 +312,8 @@ class MultiDimensionalOLLEventClassificationModule(pl.LightningModule):
         tokens = torch.argmax(logits, dim=-1)
 
         #Convert to bin space / coords
-        pred = ((tokens[..., None] // self.strides) % self.token_shape).T
+        ###pred = ((tokens[..., None] // self.strides) % self.token_shape).T
+        pred = (self.coords_table[tokens]).T
 
         #Return the bin values instead of the (massive) logit tensor as the logits aren't needed in predict()
         #This saves huge amounts of memory and allows pl.Trainer to be used

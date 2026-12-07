@@ -669,12 +669,16 @@ class MultiDimensionalClassificationEventDataset(Dataset):
             "lepton": self.lepton_tensor[idx],
             "lepton_mask": self.lepton_mask[idx],
             "target": self.target_tensor[idx],
+            #Avoid recalculating target bins
+            "binned_target" : self.binned_target_tensor[:,idx],
         }
         if self.keep_unscaled_data:
             batch["global_unscaled"] = self.global_unscaled_tensor[idx]
             batch["jet_unscaled"] = self.jet_unscaled_tensor[idx]
             batch["lepton_unscaled"] = self.lepton_unscaled_tensor[idx]
             batch["target_unscaled"] = self.target_unscaled_tensor[idx]
+            #Just in case
+            batch["binned_target_unscaled"] = self.binned_target_tensor[:,idx]
         return batch
 
 class EncoderClassificationEventDataset(Dataset):
