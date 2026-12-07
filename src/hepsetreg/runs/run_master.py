@@ -349,8 +349,11 @@ def predict(config):
         trainer = pl.Trainer(accelerator=config["accelerator"], devices=1, logger=False)
         outputs = trainer.predict(module, dataloaders=loader)  # list of per-batch {"pred", "target"} dicts
 
+        #Read out the binned predictions feature by feature
+        #predict_step returns the bin values instead of the token values unlike the other step functions for the multidimensional case
         binned_preds = [torch.cat([out["pred"][i] for out in outputs]) for i in range(len(target_features))]
 
+        #The binned targets are stored in the dataset object to avoid converting to tokens and back for no reason
         binned_targets = ds.binned_target_tensor
 
         #Original continuous target values for peformance metrics
@@ -382,7 +385,6 @@ def predict(config):
 
     #Different ways of expressing the predictions depending on the metric
     prediction_datasets = {
-        #"logits" : pred_logits,
         "binned" : binned_preds,
         "continuous" : continuous_preds,
         "frequencies" : pred_frequencies,
@@ -396,12 +398,9 @@ def predict(config):
         {"function" : metrics.precision_score, "name" : "precision", "targets" : "binned", "predictions" : "binned", "kwargs" : lambda i : {"average" : "weighted"}},
         {"function" : metrics.recall_score, "name" : "recall", "targets" : "binned", "predictions" : "binned", "kwargs" : lambda i : {"average" : "weighted"}},
         {"function" : metrics.f1_score, "name" : "f1_score", "targets" : "binned", "predictions" : "binned", "kwargs" : lambda i : {"average" : "weighted"}},
-        #{"function" : metrics.top_k_accuracy_score, "name" : "top 2 accuracy", "targets" : "binned", "predictions" : "logits", "kwargs" : lambda i : {"k" : 2, "labels" : np.arange(len(pred_logits[i][0]))}},
         {"function" : lambda t, p : scipy.stats.chisquare(p,t).statistic/(len(t)-1), "name" : "reduced scipy_chi2", "targets" : "filtered frequencies", "predictions" : "filtered frequencies", "kwargs" : lambda i : {}},
         {"function" : ks_binned, "name" : "kolmogorov-smirnov", "targets" : "continuous", "predictions" : "frequencies", "kwargs" : lambda i : {"bin_edges" : feature_bin_edges[i]}},
         {"function" : lambda t, p : np.sum(scipy.special.kl_div(p,t)), "name" : "kullback-leibler", "targets" : "filtered frequencies", "predictions" : "filtered frequencies", "kwargs" : lambda i : {}},
-        #{"function" : weighted_top_k_accuracy_sum, "name" : "weighted top k accuracy sum", "targets" : "binned", "predictions" : "logits", "kwargs" : lambda i : {}},
-        #{"function" : normalised_average_target_rank, "name" : "normalised average target rank", "targets" : "binned", "predictions" : "logits", "kwargs" : lambda i : {}},
         {"function" : scipy.stats.wasserstein_distance, "name" : "wasserstein distance", "targets" : "continuous", "predictions" : "continuous", "kwargs" : lambda i : {}},
         {"function" : metrics.r2_score, "name" : "r2_score", "targets" : "continuous", "predictions" : "continuous", "kwargs" : lambda i : {}},
     ]

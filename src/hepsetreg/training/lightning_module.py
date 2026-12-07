@@ -238,16 +238,6 @@ class MultiDimensionalOLLEventClassificationModule(pl.LightningModule):
     def forward(self, batch):
         return self.model(batch)
 
-    def logits_to_bins(self,logits):
-        #Token value is highest logit
-        tokens = torch.argmax(logits, dim=-1)
-
-        #Move shape and strides to cpu as tokens is on the cpu
-        token_shape = self.token_shape.cpu()
-        strides = self.strides.cpu()
-
-        return ((tokens[..., None] // strides) % token_shape).T
-
     def multidimensional_oll(self,logits,targets,k):
 
         #Find the top k predictions for each event
@@ -314,7 +304,8 @@ class MultiDimensionalOLLEventClassificationModule(pl.LightningModule):
         #Convert to bin space / coords
         pred = ((tokens[..., None] // self.strides) % self.token_shape).T
 
-        #Return the bin values instead of the (massive) logit tensor
+        #Return the bin values instead of the (massive) logit tensor as the logits aren't needed in predict()
+        #This saves huge amounts of memory and allows pl.Trainer to be used
         return {"pred": pred.cpu(), "target": batch["target"].cpu()}
 
     def configure_optimizers(self):
