@@ -209,7 +209,7 @@ class MultiDimensionalEventClassificationModule(pl.LightningModule):
         return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, "monitor": "val_loss"}}
 
 class MultiDimensionalOLLEventClassificationModule(pl.LightningModule):
-    def __init__(self, model, token_shape, learning_rate=1e-3, weight_decay=0.0, scheduler_fn=None):
+    def __init__(self, model, token_shape, k=1, learning_rate=1e-3, weight_decay=0.0, scheduler_fn=None):
         super().__init__()
         self.model = model
 
@@ -241,13 +241,15 @@ class MultiDimensionalOLLEventClassificationModule(pl.LightningModule):
 
         self.register_buffer("coords_table", coords_table)
 
+        self.k = k
+
     def forward(self, batch):
         return self.model(batch)
 
-    def multidimensional_oll(self,logits,targets,k):
+    def multidimensional_oll(self,logits,targets):
 
         #Find the top k predictions for each event
-        topk_logits, topk_indices = torch.topk(logits, k=k, dim=-1)
+        topk_logits, topk_indices = torch.topk(logits, k=self.k, dim=-1)
 
         #Convert logits to probabilities
         topk_probs = F.softmax(topk_logits, dim=-1)
@@ -279,11 +281,8 @@ class MultiDimensionalOLLEventClassificationModule(pl.LightningModule):
 
         loss = self.loss_fn(preds, batch["target"])
 
-        #Check top 25 logits
-        k = 25
-
         #Add multidimensional OLL to overall loss
-        loss += self.multidimensional_oll(preds,batch["binned_target"],k)
+        loss += self.multidimensional_oll(preds,batch["binned_target"])
         
         self.log(
             f"{stage}_loss", loss,

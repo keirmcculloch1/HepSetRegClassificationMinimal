@@ -44,6 +44,7 @@ train:
   shape_weight: 0.1
   accelerator: gpu
   compile_model: true
+  k_oll : 5000
 
 predict:
   # fill in the actual run's version_N and checkpoint filename

@@ -157,7 +157,7 @@ def train(config):
         if config["model_type"] == "multidimensional_oll":
 
             module = MultiDimensionalOLLEventClassificationModule(
-                model, learning_rate=config["learning_rate"], scheduler_fn=scheduler_fn, token_shape=token_map.shape
+                model, learning_rate=config["learning_rate"], scheduler_fn=scheduler_fn, token_shape=token_map.shape, k=config["k_oll"]
             )
 
         else:
