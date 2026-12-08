@@ -45,6 +45,7 @@ train:
   accelerator: gpu
   compile_model: true
   k_oll : 5000
+  n_clusters: 5000
 
 predict:
   # fill in the actual run's version_N and checkpoint filename

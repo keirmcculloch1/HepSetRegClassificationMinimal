@@ -38,6 +38,7 @@ from hepsetreg.config import load_config
 from hepsetreg.datasets.EventDatasetBase import EventDataModule, EventDataset, _identity_collate, load_arrays
 from hepsetreg.datasets.EventDatasetBase import ClassificationEventDataModule, ClassificationEventDataset
 from hepsetreg.datasets.EventDatasetBase import MultiDimensionalClassificationEventDataModule, MultiDimensionalClassificationEventDataset
+from hepsetreg.datasets.EventDatasetBase import ClusteringEventDataModule, ClusteringEventDataset
 
 from hepsetreg.losses.shape_losses import SHAPE_LOSSES
 from hepsetreg.training.lightning_module import EventRegressionModule
@@ -45,12 +46,17 @@ from hepsetreg.training.shape_module import ShapeRegressionModule
 from hepsetreg.training.lightning_module import EventClassificationModule
 from hepsetreg.training.lightning_module import MultiDimensionalEventClassificationModule
 from hepsetreg.training.lightning_module import MultiDimensionalOLLEventClassificationModule
+from hepsetreg.training.lightning_module import EventClusteringModule
 
 import sklearn.metrics as metrics
 
 import scipy.stats
 
 import scipy.special
+
+from sklearn.cluster import MiniBatchKMeans
+
+import pickle
 
 from hepsetreg.metrics import weighted_top_k_accuracy_sum, normalised_average_target_rank, ks_binned
 from hepsetreg.binning import calculate_bin_edges, generate_token_map, unbin, frequencies
@@ -93,6 +99,12 @@ def build_model(config):
 
         head = MultiDimensionalClassificationHead(d_model=config["d_model"], classes_per_feature=classes_per_feature)
         return EventClassifier(backbone, head)
+
+    elif config["model_type"] == "clustering":
+
+        head = RegressionHead(d_model=config["d_model"], output_dim=config["n_clusters"])
+
+        return EventRegressor(backbone, head)
 
     return None
 
@@ -163,8 +175,21 @@ def train(config):
         else:
 
             module = MultiDimensionalEventClassificationModule(
-                model, learning_rate=config["learning_rate"], scheduler_fn=scheduler_fn,
+                model, learning_rate=config["learning_rate"], scheduler_fn=scheduler_fn, token_shape=token_map.shape
             )
+
+    elif config["model_type"] == "clustering":
+
+        untrained_km = MiniBatchKMeans(n_clusters=config["n_clusters"], batch_size=config["batch_size"], n_init=3)
+
+        dm = ClusteringEventDataModule(
+            config["train_path"], config["val_path"], features=config["features"], feature_bin_edges = feature_bin_edges, batch_size=config["batch_size"],
+            cluster_model = untrained_km, train_cluster = True,
+        )
+
+        module = EventClusteringModule(
+            model, learning_rate=config["learning_rate"], scheduler_fn=scheduler_fn,
+        )
 
     log_name = "event_" + config["model_type"]
 
@@ -188,23 +213,24 @@ def train(config):
     # the model exactly the way this run did -- it can't guess or refit them.
     model_config = {key: config[key] for key in MODEL_KEYS}
     model_config["features"] = config["features"]
+
+    if config["model_type"] == "clustering":
+        model_config["n_clusters"] = config["n_clusters"]
+
     torch.save(
         {"stats": dm.stats, "max_jets": dm.train_dataset.max_jets, "model_config": model_config, "bin_edges" : feature_bin_edges},
         f"{logger.log_dir}/stats.pt",
     )
     print(f"done training. checkpoint + stats saved under {logger.log_dir}")
 
-def move_to_device(batch, device):
-    if isinstance(batch, torch.Tensor):
-        return batch.to(device)
-    elif isinstance(batch, dict):
-        return {k: move_to_device(v, device) for k, v in batch.items()}
-    elif isinstance(batch, list):
-        return [move_to_device(v, device) for v in batch]
-    elif isinstance(batch, tuple):
-        return tuple(move_to_device(v, device) for v in batch)
-    return batch
+    #Save clustering model using pickle
+    if config["model_type"] == "clustering":
+        #Get kmeans from the training dataset object
+        km = dm.train_dataset.km
 
+        #Save kmeans to a file
+        run_name = config.get("run_name")
+        pickle.dump(km, open(run_name+"_cluster_model.pkl","wb"))
 
 def predict(config):
     torch.set_num_threads(4)  # see the comment in train()
@@ -330,7 +356,7 @@ def predict(config):
         if config["model_type"] == "multidimensional_oll":
             module = MultiDimensionalOLLEventClassificationModule(model, token_shape=token_map.shape)
         else:
-            module = MultiDimensionalEventClassificationModule(model)
+            module = MultiDimensionalEventClassificationModule(model, token_shape=token_map.shape)
 
         # if the checkpoint was saved from a torch.compile(model)-wrapped run,
         # its keys are prefixed "_orig_mod." -- strip it so they match this
@@ -361,6 +387,94 @@ def predict(config):
 
         #Unbinned prediction values for comparison to continuous target values
         continuous_preds = torch.tensor([unbin(binned_preds[i],feature_bin_edges[i]) for i,feature in enumerate(target_features)])
+
+    elif config["model_type"] == "clustering":
+
+        #Load cluster model
+        run_name = config.get("run_name")
+        km = pickle.load(open(run_name+"_cluster_model.pkl","rb"))
+
+        module = EventClusteringModule(model)
+
+        # if the checkpoint was saved from a torch.compile(model)-wrapped run,
+        # its keys are prefixed "_orig_mod." -- strip it so they match this
+        # plain, uncompiled model's keys.
+        state_dict = {k.replace("._orig_mod.", "."): v for k, v in checkpoint["state_dict"].items()}
+        module.load_state_dict(state_dict)
+
+        ds = ClusteringEventDataset(
+            config["data_path"], features=model_config["features"], feature_bin_edges = feature_bin_edges, stats=stats, max_jets=max_jets,
+            cluster_model=km)
+
+        loader = DataLoader(ds, batch_size=config["batch_size"], shuffle=False, collate_fn=_identity_collate)
+
+        # Trainer.predict() puts the module in eval mode, disables gradients,
+        # and moves both module and batches to the accelerator -- no manual
+        # .eval()/.to(device)/no_grad()/per-batch transfer loop needed.
+        trainer = pl.Trainer(accelerator=config["accelerator"], devices=1, logger=False)
+        outputs = trainer.predict(module, dataloaders=loader)  # list of per-batch {"pred", "target"} dicts
+
+        #Prediction logits (values can be outside of 0-1 range, don't represent a probability yet)
+        pred_logits = torch.cat([out["pred"] for out in outputs])
+
+        #Cluster prediction is highest value logit index
+        cluster_preds = torch.argmax(pred_logits, dim=-1)
+
+        """#Read out the clustered predictions feature by feature
+        cluster_preds = [torch.cat([out["pred"][i] for out in outputs]) for i in range(len(target_features))]"""
+
+        #Clustered target values
+        #cluster_targets = [torch.cat([out["target"][i] for out in outputs]) for i in range(len(target_features))]
+        cluster_targets = ds.target_tensor
+
+        #Original continuous target values for peformance metrics
+        continuous_targets = torch.stack([ds.continuous_target_tensor[i] for i in range(len(target_features))])
+
+        #Unclustered prediction values for comparison to continuous target values
+        continuous_preds_scaled = torch.tensor(km.cluster_centers_[cluster_preds.cpu().numpy()]).T
+
+        #Load stats to unscale continuous values
+        t_mean, t_std = stats["target"]
+        t_mean, t_std = torch.as_tensor(t_mean), torch.as_tensor(t_std)
+
+        continuous_preds = torch.empty(continuous_preds_scaled.shape)
+
+        #Calculate unscaled tensor values
+        for i in range(len(t_mean)):
+            continuous_preds[i] = continuous_preds_scaled[i] * (t_std[i] + 1e-8) + t_mean[i]
+
+        #Bin the continuous values the same as the classification methods
+
+        #All events as indicies
+        indices = np.arange(len(continuous_targets[0]))
+
+        #Iterate through each target feature's individual binning
+        for i,bin_edges in enumerate(feature_bin_edges):
+
+            #Filter out indices with values outside the binning range
+            mask = ( (continuous_targets[i,indices] >= bin_edges[0]) & (continuous_targets[i,indices] < bin_edges[-1]) )
+            indices = indices[mask]
+
+        #Apply filter to both continuous arrays
+        continuous_targets = continuous_targets[:,indices]
+        continuous_preds = continuous_preds[:,indices]
+
+        #Create a new arrays to hold the binned values
+        binned_targets = torch.empty(continuous_targets.shape,dtype=int)
+        binned_preds = torch.empty(continuous_preds.shape,dtype=int)
+
+        #Bin the arrays according to the bin edges
+        for i,bin_edges in enumerate(feature_bin_edges):
+            binned_targets[i] = torch.bucketize(continuous_targets[i],torch.from_numpy(bin_edges),right=True)-1
+            binned_preds[i] = torch.bucketize(continuous_preds[i],torch.from_numpy(bin_edges),right=True)-1
+
+        #Any predictions outside the binning range are moved to the first/last bin
+        for i,bin_edges in enumerate(feature_bin_edges):
+
+            highest_bin = len(bin_edges)-2
+
+            binned_preds[i][binned_preds[i] == -1] = 0
+            binned_preds[i][binned_preds[i] == highest_bin+1] = highest_bin
 
     #Frequency with which each bin appears
     target_frequencies = [frequencies(binned_targets[i],config,feature) for i,feature in enumerate(target_features)]
