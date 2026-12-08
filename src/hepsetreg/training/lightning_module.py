@@ -167,6 +167,24 @@ class MultiDimensionalEventClassificationModule(pl.LightningModule):
         self.scheduler_fn = scheduler_fn  # optimizer -> LR scheduler, or None for a constant LR
         self.save_hyperparameters(ignore=["model", "scheduler_fn"])
 
+        #Save token shape as a tensor
+        shape_tensor = torch.tensor(token_shape, dtype=torch.long)
+
+        #Strides: the numbers you have to floor divide by to get the distance along each dimension/feature
+        strides = torch.empty(len(token_shape), dtype=torch.long)
+
+        #Calculate strides
+        strides[-1] = 1
+        strides[:-1] = torch.cumprod(shape_tensor.flip(0)[:-1],dim=0).flip(0)
+
+        token_ids = torch.arange(torch.prod(shape_tensor),dtype=torch.long)
+
+        #Mapping from token to bins
+        coords_table = ((token_ids[:, None] // strides)% shape_tensor)
+
+        #Save the coordinate table in a way that will mean lightning moves it to the correct device
+        self.register_buffer("coords_table", coords_table)
+
     def forward(self, batch):
         return self.model(batch)
 
@@ -195,8 +213,18 @@ class MultiDimensionalEventClassificationModule(pl.LightningModule):
         unscale once at the end -- Trainer.predict() already handles model
         eval-mode, no_grad, and per-batch device transfer, so there's no
         manual loop or .to(device) needed on the caller's side."""
-        pred = self.model(batch)
-        #Preds is a tuple so iterate through each sub-tensor to apply .cpu()
+        #Get token logits
+        logits = self.model(batch)
+
+        #Find predicted token
+        tokens = torch.argmax(logits, dim=-1)
+
+        #Convert to bin space / coords
+        ###pred = ((tokens[..., None] // self.strides) % self.token_shape).T
+        pred = (self.coords_table[tokens]).T
+
+        #Return the bin values instead of the (massive) logit tensor as the logits aren't needed in predict()
+        #This saves huge amounts of memory and allows pl.Trainer to be used
         return {"pred": pred.cpu(), "target": batch["target"].cpu()}
 
     def configure_optimizers(self):
@@ -231,14 +259,12 @@ class MultiDimensionalOLLEventClassificationModule(pl.LightningModule):
         strides[-1] = 1
         strides[:-1] = torch.cumprod(shape_tensor.flip(0)[:-1],dim=0).flip(0)
 
-        """#Save the variables in a way that will mean lightning moves them to the correct devices
-        self.register_buffer("token_shape", shape_tensor)
-        self.register_buffer("strides", strides)"""
-
         token_ids = torch.arange(torch.prod(shape_tensor),dtype=torch.long)
 
+        #Mapping from token to bins
         coords_table = ((token_ids[:, None] // strides)% shape_tensor)
 
+        #Save the coordinate table in a way that will mean lightning moves it to the correct device
         self.register_buffer("coords_table", coords_table)
 
         self.k = k
